@@ -29,7 +29,7 @@
 // --- Version ------------------------------------------------
 // Bump this with every deploy. The app compares it against its own
 // version and warns the admin if the deployed backend is stale.
-var VERSION = 18;
+var VERSION = 19;
 
 // --- Helpers ------------------------------------------------
 
@@ -187,7 +187,7 @@ function doGet(e) {
       // Saturdays) posting one of them must not mark both. A post only joins
       // a shift whose hours it overlaps. Partial posts (8-10 of an 8-3 shift)
       // still overlap, and a post with unreadable times matches as before.
-      function followChain(posted, startName, visited, tmplTime) {
+      function followChain(posted, startName, visited, tmplTime, tmplLoc, dayLocs) {
         var current = startName;
         var openPost = null;
         var span = clockSpan_(tmplTime, '');
@@ -198,10 +198,7 @@ function doGet(e) {
             var p = posted[i];
             if (visited[p.ID]) continue;
             if (p.PostedBy !== current) continue;
-            if (span) {
-              var ps = clockSpan_(p.StartTime, p.EndTime);
-              if (ps && Math.min(ps.end, span.end) - Math.max(ps.start, span.start) <= 0) continue;
-            }
+            if (!postFitsShift_(p, span, tmplLoc, dayLocs)) continue;
             next = p;
             break;
           }
@@ -261,6 +258,9 @@ function doGet(e) {
           return sd === dateStr && (s.Status === 'open' || s.Status === 'claimed' || s.Status === 'not_needed');
         });
 
+        // The places shifts happen today (Desk, Court Maintenance, ...)
+        var dayLocs = locationsOf_(templateShifts);
+
         // Build shifts for this day
         var dayShifts = templateShifts.map(function(tmpl) {
           var isOpen = String(tmpl.staff).trim().toLowerCase() === 'open';
@@ -284,7 +284,7 @@ function doGet(e) {
               // Follow the chain past the claimer -- they may have re-posted
               var visited = {};
               visited[claimed.ID] = true;
-              var res = followChain(postedForDate, String(claimed.ClaimedBy), visited, tmpl.time);
+              var res = followChain(postedForDate, String(claimed.ClaimedBy), visited, tmpl.time, tmpl.location, dayLocs);
               if (res.notNeeded) {
                 return withPost({ time: tmpl.time, location: tmpl.location, staff: res.staff,
                                   originalStaff: 'Open', status: 'not_needed' }, res.notNeeded, tmpl.time);
@@ -308,7 +308,7 @@ function doGet(e) {
           }
 
           // Regular staff -- follow the full coverage chain for this date
-          var res = followChain(postedForDate, tmpl.staff, {}, tmpl.time);
+          var res = followChain(postedForDate, tmpl.staff, {}, tmpl.time, tmpl.location, dayLocs);
 
           if (res.notNeeded) {
             var nn = { time: tmpl.time, location: tmpl.location, staff: res.staff, status: 'not_needed' };
@@ -511,8 +511,7 @@ function doPost(e) {
         if (String(rr.PostedBy) !== fromName) continue;
         if (String(rr.ShiftDate).substring(0, 10) !== rDate) continue;
         if (rr.Status !== 'open') continue;
-        var rs = clockSpan_(rr.StartTime, rr.EndTime);
-        if (rs && Math.min(rs.end, span.end) - Math.max(rs.start, span.start) <= 0) continue;
+        if (!postFitsShift_(rr, span, rLoc, locationsForDate_(rDate))) continue;
         openPost = rr;
         break;
       }
@@ -564,8 +563,7 @@ function doPost(e) {
         if (String(nr.PostedBy) !== nName) continue;
         if (String(nr.ShiftDate).substring(0, 10) !== nDate) continue;
         if (nr.Status !== 'open' && nr.Status !== 'not_needed') continue;
-        var nrs = clockSpan_(nr.StartTime, nr.EndTime);
-        if (nrs && Math.min(nrs.end, nSpan.end) - Math.max(nrs.start, nSpan.start) <= 0) continue;
+        if (!postFitsShift_(nr, nSpan, nLoc, locationsForDate_(nDate))) continue;
         if (nr.Status === 'not_needed') {
           return jsonResponse({ status: 'error', message: 'This shift is already marked not needed.' });
         }
@@ -952,6 +950,43 @@ function minutesToLabel12_(mins) {
   var ampm = h >= 12 ? 'PM' : 'AM';
   h = h % 12 || 12;
   return h + ':' + (m < 10 ? '0' : '') + m + ' ' + ampm;
+}
+
+// Does a posted row belong to this scheduled shift? Its hours must overlap,
+// AND if its location names a DIFFERENT place that has a shift that day, it
+// belongs to that other shift. (Ilia's 2-4 PM Court Maintenance "not needed"
+// overlaps the 3-8:30 PM Desk shift he took over by an hour; without the
+// location check it wrongly marked the Desk shift not needed too.) Free-typed
+// locations from old posts ("Front Desk", "Tennis") aren't a known place, so
+// they fall back to hours only, as before.
+function postFitsShift_(post, span, shiftLoc, dayLocs) {
+  if (span) {
+    var ps = clockSpan_(post.StartTime, post.EndTime);
+    if (ps && Math.min(ps.end, span.end) - Math.max(ps.start, span.start) <= 0) return false;
+  }
+  var pl = String(post.Location || '').trim().toLowerCase();
+  var sl = String(shiftLoc || '').trim().toLowerCase();
+  if (pl && sl && pl !== sl && dayLocs && dayLocs[pl]) return false;
+  return true;
+}
+
+// {"desk": true, "court maintenance": true, ...} for a list of template shifts.
+function locationsOf_(templateShifts) {
+  var out = {};
+  for (var i = 0; i < templateShifts.length; i++) {
+    var l = String(templateShifts[i].location || '').trim().toLowerCase();
+    if (l) out[l] = true;
+  }
+  return out;
+}
+
+// The places that have a shift on a date ("yyyy-MM-dd"), from the Schedule tab.
+function locationsForDate_(dateStr) {
+  var d = new Date(String(dateStr).substring(0, 10) + 'T12:00:00');
+  if (isNaN(d.getTime())) return {};
+  var dayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][d.getDay()];
+  var rows = sheetToObjects(getSheet('Schedule')).filter(function(r) { return String(r.Day).trim() === dayName; });
+  return locationsOf_(rows.map(function(r) { return { location: r.Location }; }));
 }
 
 function formatTimeForEmail(timeStr) {
