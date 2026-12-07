@@ -887,7 +887,10 @@ function getManagerEmail() {
   var config = getSheet('Config');
   var data = config.getDataRange().getValues();
   for (var i = 1; i < data.length; i++) {
-    if (data[i][0] === 'ManagerEmail') return String(data[i][1]).trim();
+    if (data[i][0] === 'ManagerEmail') {
+      var mgr = String(data[i][1]).trim();
+      return looksLikeEmail_(mgr) ? mgr : '';
+    }
   }
   return '';
 }
@@ -907,10 +910,17 @@ function getStaffEmails() {
   var emails = {};
   for (var i = 1; i < data.length; i++) {
     var name = data[i][0];
-    var email = data[i][emailCol];
-    if (name && email) emails[name] = String(email).trim();
+    var email = String(data[i][emailCol] || '').trim();
+    // Only real-looking addresses. Most emails here go to everyone in ONE
+    // message, and a single bad entry ("n/a" was typed for Roman) makes Google
+    // reject the whole send -- silently, so nobody got anything.
+    if (name && looksLikeEmail_(email)) emails[name] = email;
   }
   return emails;
+}
+
+function looksLikeEmail_(s) {
+  return /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(String(s || '').trim());
 }
 
 // Minutes since midnight from "8:00", "13:00", "8:00 AM" or "1:00 PM".
