@@ -29,7 +29,7 @@
 // --- Version ------------------------------------------------
 // Bump this with every deploy. The app compares it against its own
 // version and warns the admin if the deployed backend is stale.
-var VERSION = 19;
+var VERSION = 20;
 
 // --- Helpers ------------------------------------------------
 
@@ -546,72 +546,26 @@ function doPost(e) {
       if (String(data.pin) !== getAdminPIN()) {
         return jsonResponse({ status: 'error', message: 'Incorrect admin PIN.' });
       }
-      // A shift someone already covered: wipe it clean, as if it never
-      // happened. The person who asked gets their -1 back, the coverer's +1
-      // comes off, the History line goes, and both of them are emailed.
-      // ClaimedBy keeps "was covered by <name>" so Undo can put it back.
-      if (data.coveredId) {
-        var cSheet = getSheet('Shifts');
-        var cRow = findRowByID(cSheet, data.coveredId);
-        if (cRow === -1) return jsonResponse({ status: 'error', message: 'Shift not found.' });
-        if (cSheet.getRange(cRow, 8).getValue() !== 'claimed') {
-          return jsonResponse({ status: 'error', message: 'This shift is no longer covered. Refresh and try again.' });
-        }
-        var cPoster = String(cSheet.getRange(cRow, 2).getValue());
-        var cClaimer = String(cSheet.getRange(cRow, 9).getValue());
-        if (cPoster === 'Open') {
-          return jsonResponse({ status: 'error', message: 'Open shifts that were picked up cannot be marked not needed yet.' });
-        }
-        cSheet.getRange(cRow, 8).setValue('not_needed');
-        cSheet.getRange(cRow, 9).setValue(COVERED_MARK_ + cClaimer);
-        cSheet.getRange(cRow, 11).setValue(new Date().toISOString());
-        updateScore(cPoster, 1);
-        updateScore(cClaimer, -1);
-        removeHistoryFor_(data.coveredId);
-        notifyCoveredNotNeeded_(cPoster, cClaimer, cSheet.getRange(cRow, 3).getValue(),
-          cSheet.getRange(cRow, 4).getValue(), cSheet.getRange(cRow, 5).getValue(),
-          String(cSheet.getRange(cRow, 6).getValue()));
-        return jsonResponse({ status: 'ok', wasCovered: true, poster: cPoster, claimer: cClaimer });
-      }
+      return jsonResponse(notNeededOne_(data));
+    }
 
-      var nName = String(data.staffName || '').trim();
-      var nDate = String(data.shiftDate || '').substring(0, 10);
-      var nStart = String(data.startTime || '').trim();
-      var nEnd = String(data.endTime || '').trim();
-      var nLoc = String(data.location || '').trim();
-      var nSpan = clockSpan_(nStart, nEnd);
-      if (!nName || !nDate || !nSpan) {
-        return jsonResponse({ status: 'error', message: 'Missing shift details.' });
+    // -- Admin: a whole day is a holiday. The app sends every shift on that
+    // date; each one goes through the same rules as a single "not needed"
+    // (normal: no points; posted: refund; covered: wiped clean). Shifts
+    // already marked not needed are skipped.
+    if (action === 'markDayNotNeeded') {
+      if (String(data.pin) !== getAdminPIN()) {
+        return jsonResponse({ status: 'error', message: 'Incorrect admin PIN.' });
       }
-      var nSheet = getSheet('Shifts');
-      var nRows = sheetToObjects(nSheet);
-      var nOpen = null;
-      for (var ni = 0; ni < nRows.length; ni++) {
-        var nr = nRows[ni];
-        if (String(nr.PostedBy) !== nName) continue;
-        if (String(nr.ShiftDate).substring(0, 10) !== nDate) continue;
-        if (nr.Status !== 'open' && nr.Status !== 'not_needed') continue;
-        if (!postFitsShift_(nr, nSpan, nLoc, locationsForDate_(nDate))) continue;
-        if (nr.Status === 'not_needed') {
-          return jsonResponse({ status: 'error', message: 'This shift is already marked not needed.' });
-        }
-        nOpen = nr;
-        break;
+      var items = data.shifts || [];
+      var done = 0, skipped = 0, problems = [];
+      for (var di = 0; di < items.length; di++) {
+        var one = notNeededOne_(items[di]);
+        if (one.status === 'ok') done++;
+        else if (/already marked/.test(one.message || '')) skipped++;
+        else problems.push((items[di].staffName || items[di].label || 'A shift') + ': ' + one.message);
       }
-      var nNow = new Date().toISOString();
-      if (nOpen) {
-        // It was on the Board: take it off and give the poster their point back.
-        var nRow = findRowByID(nSheet, nOpen.ID);
-        nSheet.getRange(nRow, 8).setValue('not_needed');
-        nSheet.getRange(nRow, 9).setValue('was posted');
-        nSheet.getRange(nRow, 11).setValue(nNow);
-        updateScore(nName, 1);
-      } else {
-        nSheet.appendRow([String(Date.now()), nName, nDate, nStart, nEnd, nLoc,
-                          'Not needed (admin)', 'not_needed', '', nNow, nNow]);
-      }
-      notifyNotNeeded_(nName, nDate, nStart, nEnd, nLoc);
-      return jsonResponse({ status: 'ok', wasPosted: !!nOpen });
+      return jsonResponse({ status: 'ok', done: done, skipped: skipped, problems: problems });
     }
 
     // -- Admin: undo "not needed". A shift that had been posted goes back on
@@ -1164,8 +1118,127 @@ function notifyShiftChanged_(fromName, toName, shiftDate, startTime, endTime, lo
   }
 }
 
+// Marks one shift not needed (no PIN check -- callers check it). Returns
+// a plain result object. data: either { coveredId } for a covered shift, or
+// { staffName, shiftDate, startTime, endTime, location }.
+function notNeededOne_(data) {
+  // A shift someone already covered: wipe it clean, as if it never
+  // happened. The person who asked gets their -1 back, the coverer's +1
+  // comes off, the History line goes, and both of them are emailed.
+  // ClaimedBy keeps "was covered by <name>" so Undo can put it back.
+  if (data.coveredId) {
+    var cSheet = getSheet('Shifts');
+    var cRow = findRowByID(cSheet, data.coveredId);
+    if (cRow === -1) return { status: 'error', message: 'Shift not found.' };
+    var cStatus = cSheet.getRange(cRow, 8).getValue();
+    if (cStatus === 'not_needed') {
+      return { status: 'error', message: 'This shift is already marked not needed.' };
+    }
+    if (cStatus !== 'claimed') {
+      return { status: 'error', message: 'This shift is no longer covered. Refresh and try again.' };
+    }
+    var cPoster = String(cSheet.getRange(cRow, 2).getValue());
+    var cClaimer = String(cSheet.getRange(cRow, 9).getValue());
+    if (cPoster === 'Open') {
+      return { status: 'error', message: 'Open shifts that were picked up cannot be marked not needed yet.' };
+    }
+    // A cover can be a chain: Lisa asked, Angel took it, then Angel asked
+    // and Randy took it. Wipe every link back to the start, or Lisa would
+    // keep her -1 for a shift nobody works.
+    var links = [String(data.coveredId)];
+    var all = sheetToObjects(cSheet);
+    var cur = null;
+    for (var k = 0; k < all.length; k++) if (String(all[k].ID) === String(data.coveredId)) cur = all[k];
+    for (var hop = 0; cur && hop < 10; hop++) {
+      var span = clockSpan_(cur.StartTime, cur.EndTime);
+      var prev = null;
+      for (var m = 0; m < all.length; m++) {
+        var a = all[m];
+        if (a.Status !== 'claimed' || links.indexOf(String(a.ID)) !== -1) continue;
+        if (String(a.ClaimedBy) !== String(cur.PostedBy) || String(a.PostedBy) === 'Open') continue;
+        if (String(a.ShiftDate).substring(0, 10) !== String(cur.ShiftDate).substring(0, 10)) continue;
+        if (!postFitsShift_(a, span, cur.Location, null)) continue;
+        prev = a; break;
+      }
+      if (!prev) break;
+      links.push(String(prev.ID));
+      cur = prev;
+    }
+    for (var li = 0; li < links.length; li++) wipeCover_(cSheet, links[li]);
+    return { status: 'ok', wasCovered: true, poster: cPoster, claimer: cClaimer, links: links.length };
+  }
+
+  var nName = String(data.staffName || '').trim();
+  var nDate = String(data.shiftDate || '').substring(0, 10);
+  var nStart = String(data.startTime || '').trim();
+  var nEnd = String(data.endTime || '').trim();
+  var nLoc = String(data.location || '').trim();
+  var nSpan = clockSpan_(nStart, nEnd);
+  if (!nName || !nDate || !nSpan) {
+    return { status: 'error', message: 'Missing shift details.' };
+  }
+  var nSheet = getSheet('Shifts');
+  var nRows = sheetToObjects(nSheet);
+  var nOpen = null;
+  for (var ni = 0; ni < nRows.length; ni++) {
+    var nr = nRows[ni];
+    if (String(nr.PostedBy) !== nName) continue;
+    if (String(nr.ShiftDate).substring(0, 10) !== nDate) continue;
+    if (nr.Status !== 'open' && nr.Status !== 'not_needed') continue;
+    if (!postFitsShift_(nr, nSpan, nLoc, locationsForDate_(nDate))) continue;
+    if (nr.Status === 'not_needed') {
+      return { status: 'error', message: 'This shift is already marked not needed.' };
+    }
+    nOpen = nr;
+    break;
+  }
+  var nNow = new Date().toISOString();
+  if (nOpen) {
+    // It was on the Board: take it off and give the poster their point back.
+    var nRow = findRowByID(nSheet, nOpen.ID);
+    nSheet.getRange(nRow, 8).setValue('not_needed');
+    nSheet.getRange(nRow, 9).setValue('was posted');
+    nSheet.getRange(nRow, 11).setValue(nNow);
+    updateScore(nName, 1);
+  } else {
+    nSheet.appendRow([newId_(), nName, nDate, nStart, nEnd, nLoc,
+                      'Not needed (admin)', 'not_needed', '', nNow, nNow]);
+  }
+  notifyNotNeeded_(nName, nDate, nStart, nEnd, nLoc);
+  return { status: 'ok', wasPosted: !!nOpen };
+}
+
+// A fresh row ID (the clock in ms). Never repeats within one request, so a
+// holiday that adds several rows at once can't give two of them the same ID.
+var lastId_ = 0;
+function newId_() {
+  var id = Date.now();
+  if (id <= lastId_) id = lastId_ + 1;
+  lastId_ = id;
+  return String(id);
+}
+
 // Marker kept in ClaimedBy when a covered shift is marked not needed.
 var COVERED_MARK_ = 'was covered by ';
+
+// Undoes one cover: marks the row not needed (remembering who covered, for
+// Undo), gives the poster their -1 back, takes the coverer's +1 off, removes
+// the History line and emails both.
+function wipeCover_(sheet, id) {
+  var row = findRowByID(sheet, id);
+  if (row === -1) return;
+  var poster = String(sheet.getRange(row, 2).getValue());
+  var claimer = String(sheet.getRange(row, 9).getValue());
+  sheet.getRange(row, 8).setValue('not_needed');
+  sheet.getRange(row, 9).setValue(COVERED_MARK_ + claimer);
+  sheet.getRange(row, 11).setValue(new Date().toISOString());
+  updateScore(poster, 1);
+  updateScore(claimer, -1);
+  removeHistoryFor_(id);
+  notifyCoveredNotNeeded_(poster, claimer, sheet.getRange(row, 3).getValue(),
+    sheet.getRange(row, 4).getValue(), sheet.getRange(row, 5).getValue(),
+    String(sheet.getRange(row, 6).getValue()));
+}
 
 // Removes the History line for one covered shift (by its Shifts ID).
 function removeHistoryFor_(id) {

@@ -312,6 +312,9 @@
       margin-bottom: 0;
     }
     .schedule-day-header {
+      display: flex;
+      align-items: center;
+      gap: 6px;
       font-size: 15px;
       font-weight: 700;
       color: #052d54;
@@ -495,6 +498,12 @@
     @keyframes sheetUp { from { transform: translateY(40px); opacity: 0; } to { transform: none; opacity: 1; } }
     .sheet-title { font-size: 17px; font-weight: 700; color: #052d54; text-align: center; }
     .sheet-sub { font-size: 13px; color: #666; text-align: center; margin: 4px 0 12px; line-height: 1.4; }
+    .day-holiday-btn {
+      margin-left: auto; font-size: 11px; font-weight: 600; color: #6b7280;
+      background: #f3f4f6; border: 1px solid #d1d5db; border-radius: 999px;
+      padding: 3px 10px; cursor: pointer; font-family: inherit;
+    }
+    .day-holiday-btn:active { opacity: 0.7; }
     .sheet-btn {
       display: block; width: 100%;
       padding: 14px; margin-top: 8px;
@@ -969,7 +978,7 @@
 
 <script>
 // ─── State ────────────────────────────────────────────
-const APP_VERSION = 19; // must match VERSION in google-apps-script.js
+const APP_VERSION = 20; // must match VERSION in google-apps-script.js
 let API_URL = localStorage.getItem('shiftCoverageUrl') || 'https://script.google.com/macros/s/AKfycbxkBFAEw8y02BJzlpZdB2rik27ZSoIq5C9ER3d80Dc3UXTwLOxSlSurnyWD1Nkgq6kIww/exec';
 let currentUser = localStorage.getItem('shiftCoverageUser') || '';
 let adminVerified = false;
@@ -1171,6 +1180,7 @@ async function renderSchedule() {
     const [resp] = await Promise.all([fetchAPI('getSchedule'), loadIsAdmin()]);
     if (resp.status !== 'ok') throw new Error(resp.message);
     scheduleShifts = [];
+    scheduleDays = [];
 
     const schedule = resp.schedule || [];
     container.innerHTML = '';
@@ -1180,7 +1190,30 @@ async function renderSchedule() {
       card.className = 'card schedule-day' + (day.isToday ? ' schedule-today' : '');
 
       const dateLabel = formatDate(day.date);
-      let inner = `<div class="schedule-day-header">${escapeHtml(day.day)}${day.isToday ? ' — Today' : ''}<span class="schedule-date-sub">${dateLabel}</span></div>`;
+      // Admin: every shift that day that can still be marked not needed,
+      // for the one-tap Holiday button.
+      const holidayItems = [];
+      if (isAdminUser === true) {
+        day.shifts.forEach(shift => {
+          if (!canMarkNotNeeded(shift)) return;
+          const line = shift.time + (shift.location ? ' \u00b7 ' + shift.location : '') + ' \u00b7 ' + shift.staff;
+          if (shift.status === 'covered') {
+            holidayItems.push({ coveredId: shift.postId, label: shift.staff, line: line });
+          } else {
+            const parts = shift.time.split(/\s*[\u2013\u2014-]\s*/);
+            const start = to24h(parts[0]), end = to24h(parts[1]);
+            if (!start || !end) return;
+            holidayItems.push({ staffName: shift.staff, shiftDate: day.date, startTime: start, endTime: end,
+                                location: shift.location || '', line: line });
+          }
+        });
+      }
+      let holidayBtn = '';
+      if (holidayItems.length) {
+        const di = scheduleDays.push({ date: day.date, items: holidayItems }) - 1;
+        holidayBtn = '<button class="day-holiday-btn" onclick="askHoliday(' + di + ')">Holiday</button>';
+      }
+      let inner = `<div class="schedule-day-header"><span>${escapeHtml(day.day)}${day.isToday ? ' — Today' : ''}<span class="schedule-date-sub">${dateLabel}</span></span>${holidayBtn}</div>`;
 
       if (day.shifts.length === 0) {
         inner += '<div class="schedule-closed">No shifts</div>';
@@ -1457,6 +1490,42 @@ function askCoveredNotNeeded(sh) {
       }
       adminPIN = pin;
       showToast('Marked not needed. ' + asker + ' and ' + coverer + ' have been emailed.');
+      renderSchedule();
+      updateBoardBadge();
+    }
+  );
+}
+
+// --- Admin: a whole day is a holiday ------------------------------------
+let scheduleDays = [];   // per day: the shifts the Holiday button would mark
+
+function askHoliday(di) {
+  const d = scheduleDays[di];
+  if (!d || !d.items.length) return;
+  const n = d.items.length;
+  showConfirm(
+    'Mark ' + formatDate(d.date) + ' as a holiday?\n\n'
+      + (n === 1 ? 'This shift becomes' : 'All ' + n + ' shifts become') + ' not needed:\n'
+      + d.items.map(it => it.line).join('\n')
+      + '\n\nAnyone who asked for cover gets their point back, covers are wiped clean, '
+      + 'and everyone affected gets an email. Each shift can still be undone on its own.',
+    async () => {
+      const pin = await askAdminPin('Enter the admin PIN to mark the holiday');
+      if (!pin) return;
+      showToast('Saving...');
+      const shifts = d.items.map(({ line, ...rest }) => rest);
+      const r = await postAPI({ action: 'markDayNotNeeded', pin: pin, shifts: shifts });
+      if (r.status !== 'ok') {
+        if (/PIN/i.test(r.message || '')) adminPIN = '';
+        showToast(r.message || 'Could not save. Try again.');
+        return;
+      }
+      adminPIN = pin;
+      if (r.problems && r.problems.length) {
+        showToast(r.done + ' marked not needed. Could not do: ' + r.problems.join('; '));
+      } else {
+        showToast(formatDate(d.date) + ' is a holiday: ' + r.done + ' shift' + (r.done === 1 ? '' : 's') + ' not needed.');
+      }
       renderSchedule();
       updateBoardBadge();
     }
