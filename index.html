@@ -1392,6 +1392,9 @@ function pinDone(val) {
 // --- Admin: a shift isn't needed this date ------------------------------
 function canMarkNotNeeded(shift) {
   if (isAdminUser !== true) return false;
+  // A covered shift can be marked not needed too (points are wiped clean),
+  // except an open shift someone picked up.
+  if (shift.status === 'covered') return !!shift.postId && shift.originalStaff && shift.originalStaff !== 'Open';
   if (shift.status !== 'normal' && shift.status !== 'needs_coverage') return false;
   return !!shift.staff && shift.staff.toLowerCase() !== 'open';
 }
@@ -1402,6 +1405,7 @@ function askNotNeeded(idx) {
   const parts = sh.time.split(/\s*[–—-]\s*/);
   const start = to24h(parts[0]), end = to24h(parts[1]);
   if (!start || !end) { showToast('Could not read that shift\'s times.'); return; }
+  if (sh.status === 'covered') { askCoveredNotNeeded(sh); return; }
   showConfirm(
     'Mark this shift not needed?\n\n' + formatDate(sh.date) + '\n' + sh.time
       + (sh.location ? ' · ' + sh.location : '') + '\n' + sh.staff
@@ -1427,6 +1431,38 @@ function askNotNeeded(idx) {
   );
 }
 
+// A covered shift: the person who asked gets their -1 back and the
+// coverer's +1 comes off, as if the shift never happened.
+function askCoveredNotNeeded(sh) {
+  const asker = sh.originalStaff, coverer = sh.staff;
+  showConfirm(
+    'Mark this shift not needed?\n\n' + formatDate(sh.date) + '\n' + sh.time
+      + (sh.location ? ' \u00b7 ' + sh.location : '') + '\n' + coverer + ' covering ' + asker
+      + '\n\nNobody needs to come in. Points are put back as if it never happened: '
+      + asker + ' gets their point back and ' + coverer + '\'s +1 comes off. Both get an email.',
+    async () => {
+      const pin = await askAdminPin('Enter the admin PIN to mark it not needed');
+      if (!pin) return;
+      showToast('Saving...');
+      const r = await postAPI({ action: 'markNotNeeded', pin: pin, coveredId: sh.postId });
+      if (r.status !== 'ok') {
+        if (/PIN/i.test(r.message || '')) adminPIN = '';
+        showToast(r.message || 'Could not save. Try again.');
+        return;
+      }
+      if (!r.wasCovered) {   // an older script ignored coveredId
+        showToast('Saved, but the script needs updating. Tell J.C.');
+        renderSchedule();
+        return;
+      }
+      adminPIN = pin;
+      showToast('Marked not needed. ' + asker + ' and ' + coverer + ' have been emailed.');
+      renderSchedule();
+      updateBoardBadge();
+    }
+  );
+}
+
 function askUndoNotNeeded(idx) {
   const sh = scheduleShifts[idx];
   if (!sh || !sh.postId) return;
@@ -1442,7 +1478,8 @@ function askUndoNotNeeded(idx) {
         return;
       }
       adminPIN = pin;
-      showToast(r.backOnBoard ? 'Back on the Board as needing cover.' : 'Shift is back to normal.');
+      showToast(r.backOnBoard ? 'Back on the Board as needing cover.'
+              : r.coveredBy ? 'Back to covered by ' + r.coveredBy + '.' : 'Shift is back to normal.');
       renderSchedule();
       updateBoardBadge();
     });
